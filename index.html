@@ -704,6 +704,7 @@ button:disabled{opacity:.5}
 .cur{border:2px solid var(--acc)}
 .cur .num{font-size:13px;color:var(--acc);font-weight:700}
 .cur .addr{font-size:20px;font-weight:700;margin:4px 0 12px;line-height:1.25;overflow-wrap:anywhere}
+a.btn.tesla{background:#e82127}
 a.btn{display:flex;align-items:center;justify-content:center;text-decoration:none;font-weight:700;min-height:54px;border-radius:10px;background:#1a73e8;color:#fff;font-size:17px}
 .grid2{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:8px;margin-top:8px}
 ol.stops{list-style:none;margin:0;padding:0}
@@ -744,6 +745,11 @@ details summary{cursor:pointer;font-weight:600;min-height:32px}
     <input type="text" id="startText" placeholder="e.g. Delivery hub, Sector 18, Noida">
     <p class="hint" id="startInfo">No start set yet.</p>
     <label class="chk"><input type="checkbox" id="ret"> Come back to the start at the end</label>
+    <label>Navigate with</label>
+    <div class="row">
+      <label class="chk" style="margin:0"><input type="radio" name="navApp" id="navG" value="google"> Google Maps</label>
+      <label class="chk" style="margin:0"><input type="radio" name="navApp" id="navT" value="tesla"> Tesla app</label>
+    </div>
   </div>
 
   <div class="card">
@@ -785,6 +791,8 @@ details summary{cursor:pointer;font-weight:600;min-height:32px}
       <button id="back">↶ Undo last</button>
       <button id="moveCur">Fix pin</button>
     </div>
+    <p class="hint" id="navHint"></p>
+    <button id="navSw" style="width:100%;margin-top:8px;min-height:40px;font-size:14px"></button>
   </div>
   <div class="card hide" id="finished"><h2>All stops done 🎉</h2><p class="hint" id="finTxt"></p></div>
 
@@ -829,6 +837,7 @@ const save = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)) } catc
 
 let S = load(KEY, null) || { start: null, ret: false, area: '', addrs: '', stops: [], order: [], hist: [] };
 let geo = load(GKEY, {});
+if (!S.nav) S.nav = 'google';
 const persist = () => save(KEY, S);
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
@@ -936,6 +945,8 @@ showStart();
 function countLines() { const n = parseLines().length; $('cnt').textContent = n + (n === 1 ? ' address' : ' addresses') }
 for (const id of ['area', 'addrs']) $(id).addEventListener('input', () => { S.area = $('area').value; S.addrs = $('addrs').value; persist(); countLines() });
 $('ret').onchange = () => { S.ret = $('ret').checked; persist() };
+$(S.nav === 'tesla' ? 'navT' : 'navG').checked = true;
+for (const id of ['navG', 'navT']) $(id).onchange = e => { S.nav = e.target.value; persist() };
 $('startText').addEventListener('change', () => { if (!$('startText').value.trim() && S.start && !S.start.gps) { S.start = null; persist(); showStart() } });
 
 function getPos() { return new Promise((res, rej) => { if (!navigator.geolocation) return rej(new Error('no gps')); navigator.geolocation.getCurrentPosition(p => res({ lat: p.coords.latitude, lng: p.coords.longitude }), rej, { enableHighAccuracy: true, timeout: 15000, maximumAge: 60000 }) }) }
@@ -1051,7 +1062,12 @@ function render(fit) {
   if (c) {
     const idx = S.order.indexOf(cur) + 1;
     $('curNum').textContent = `Stop ${idx} of ${S.order.length}` + (c.count > 1 ? ` · ${c.count} parcels` : '');
-    $('curAddr').textContent = c.text; $('nav').href = navUrl(c);
+    $('curAddr').textContent = c.text;
+    const T = S.nav === 'tesla';
+    $('nav').href = T ? '#' : navUrl(c); $('nav').target = T ? '_self' : '_blank';
+    $('nav').textContent = T ? 'Send to Tesla' : 'Navigate in Google Maps'; $('nav').classList.toggle('tesla', T);
+    $('navHint').textContent = T ? 'Tap Send to Tesla, then pick “Tesla” in the share menu. Tapping Delivered or Not delivered sends the next stop straight away.' : '';
+    $('navSw').textContent = T ? 'Using Tesla · switch to Google Maps' : 'Using Google Maps · switch to Tesla';
   } else { const f = S.stops.filter(s => s.st === 'f').length; $('finTxt').textContent = `${delivered} parcels delivered` + (f ? `, ${f} stops not delivered.` : '.') }
   $('nav10').href = nav10Url();
   // list
@@ -1079,8 +1095,22 @@ function mark(st) {
   const n = curId(); if (n) { const s = byId(n); if (s.lat != null) map.panTo([s.lat, s.lng]) }
   window.scrollTo({ top: 0, behavior: 'smooth' });
 }
-$('done').onclick = () => mark('d');
-$('fail').onclick = () => mark('f');
+function teslaText(s) { return s.man ? `https://maps.google.com/?q=${s.lat.toFixed(6)},${s.lng.toFixed(6)}` : withArea(s.text) }
+function sendTesla(s) {
+  const text = teslaText(s);
+  if (navigator.share) navigator.share({ text }).catch(e => { if (e.name !== 'AbortError') copyFallback(text) });
+  else copyFallback(text);
+}
+function copyFallback(text) {
+  const ok = () => toast('Address copied. Open the Tesla app, tap the address bar and paste it.', 4500);
+  try { navigator.clipboard.writeText(text).then(ok, () => toast('Sharing doesn\'t work here. Open the web link in Chrome or Safari.', 4500)) }
+  catch { toast('Sharing doesn\'t work here. Open the web link in Chrome or Safari.', 4500) }
+}
+$('nav').onclick = e => { if (S.nav !== 'tesla') return; e.preventDefault(); const id = curId(); if (id) sendTesla(byId(id)) };
+function markAndSend(st) { mark(st); if (S.nav === 'tesla') { const n = curId(); if (n) sendTesla(byId(n)) } }
+$('done').onclick = () => markAndSend('d');
+$('fail').onclick = () => markAndSend('f');
+$('navSw').onclick = () => { S.nav = S.nav === 'tesla' ? 'google' : 'tesla'; $(S.nav === 'tesla' ? 'navT' : 'navG').checked = true; persist(); render() };
 $('back').onclick = () => { const id = S.hist.pop(); if (!id) return toast('Nothing to undo'); delete byId(id).st; persist(); render() };
 
 $('list').onclick = e => {
@@ -1102,7 +1132,7 @@ $('moveCur').onclick = () => { const id = curId(); if (id) startPick(byId(id)) }
 function onMapClick(e) {
   if (!picking) return;
   const s = picking; picking = null; $('pick').classList.add('hide');
-  s.lat = e.latlng.lat; s.lng = e.latlng.lng; s.q = 'ok';
+  s.lat = e.latlng.lat; s.lng = e.latlng.lng; s.q = 'ok'; s.man = 1;
   geo[withArea(s.text).toLowerCase()] = { lat: s.lat, lng: s.lng, q: 'ok' }; save(GKEY, geo);
   if (!S.order.includes(s.id)) S.order.push(s.id);
   persist(); render(); toast('Pin saved. Press Re-optimize to update the order.');
