@@ -742,7 +742,7 @@ details summary{cursor:pointer;font-weight:600;min-height:32px}
       <button id="gps">📍 Use my location</button>
     </div>
     <label for="startText">…or type the start address (warehouse / hub)</label>
-    <input type="text" id="startText" placeholder="e.g. Delivery hub, Sector 18, Noida">
+    <input type="text" id="startText" placeholder="e.g. 123 Main St, Brampton, ON L6X 0A1">
     <p class="hint" id="startInfo">No start set yet.</p>
     <label class="chk"><input type="checkbox" id="ret"> Come back to the start at the end</label>
     <label>Navigate with</label>
@@ -754,11 +754,12 @@ details summary{cursor:pointer;font-weight:600;min-height:32px}
 
   <div class="card">
     <h2>2. Paste all addresses</h2>
-    <label for="area">City / area (added to every address so the search finds the right place)</label>
-    <input type="text" id="area" placeholder="e.g. Noida, Uttar Pradesh, India">
+    <label for="area">Province (optional)</label>
+    <input type="text" id="area" placeholder="e.g. Ontario">
+    <p class="hint">Only added to an address that doesn't already have a province or postal code. Stops can be in any city or town. For the best results, include the city in each address.</p>
     <label for="addrs">One address per line</label>
-    <textarea id="addrs" placeholder="B-12, Sector 50, Noida 201301&#10;45 Park Street, Sector 62&#10;Flat 302, Tower C, Gaur City…"></textarea>
-    <p class="hint"><span id="cnt">0 lines</span>. Same address twice becomes one stop with 2 parcels. If you already have coordinates you can write <code>address | 28.57, 77.32</code>.</p>
+    <textarea id="addrs" placeholder="45 Queen St W, Brampton, ON L6Y 1L9&#10;302-10 Elm Dr, Mississauga, ON&#10;Unit 5, 2100 Steeles Ave E…"></textarea>
+    <p class="hint"><span id="cnt">0 lines</span>. Same address twice becomes one stop with 2 parcels. If you already have coordinates you can write <code>address | 43.6851, -79.7599</code>.</p>
   </div>
 
   <div class="card">
@@ -903,7 +904,8 @@ async function nominatim(q) {
   const wait = 1100 - (Date.now() - lastNom); if (wait > 0) await sleep(wait);
   lastNom = Date.now();
   let u = 'https://nominatim.openstreetmap.org/search?format=jsonv2&limit=1&q=' + encodeURIComponent(q);
-  if (S.start) { const { lat, lng } = S.start; u += `&viewbox=${lng - .4},${lat + .4},${lng + .4},${lat - .4}` }
+  if (S.start) { const { lat, lng } = S.start; u += `&viewbox=${lng - 1.5},${lat + 1.5},${lng + 1.5},${lat - 1.5}` } // prefer results near start, but not limited to it
+  u += '&countrycodes=ca'; // Canada only
   const r = await fetch(u, { headers: { 'Accept-Language': 'en' } }); if (!r.ok) throw new Error('search ' + r.status);
   const j = await r.json(); return j[0] ? { lat: +j[0].lat, lng: +j[0].lon } : null;
 }
@@ -913,19 +915,24 @@ async function photon(q) {
   const r = await fetch(u); if (!r.ok) throw new Error('photon ' + r.status);
   const j = await r.json(); const f = j.features?.[0]; return f ? { lat: f.geometry.coordinates[1], lng: f.geometry.coordinates[0] } : null;
 }
+const PROV = /\b(ON|QC|BC|AB|MB|SK|NS|NB|NL|PE|YT|NT|NU|Ontario|Quebec|Québec|British Columbia|Alberta|Manitoba|Saskatchewan|Nova Scotia|New Brunswick|Newfoundland|Prince Edward Island|Yukon|Northwest Territories|Nunavut)\b|\b[ABCEGHJ-NPRSTVXY]\d[ABCEGHJ-NPRSTV-Z]\s?\d[ABCEGHJ-NPRSTV-Z]\d\b/i;
 function withArea(q) {
-  const a = S.area.trim(); if (!a) return q;
-  const first = a.split(',')[0].trim().toLowerCase();
-  return q.toLowerCase().includes(first) ? q : q + ', ' + a;
+  const a = S.area.trim();
+  if (!a || PROV.test(q)) return q; // address already says where it is
+  return q + ', ' + a;
 }
-const far = g => S.start && hav(S.start, g) > 80;
+const far = g => S.start && hav(S.start, g) > 400; // throw away matches in the wrong part of the country
 async function geocode(q) {
   const key = withArea(q).toLowerCase();
   if (geo[key]) return geo[key];
-  const tries = [withArea(q)];
-  const parts = q.split(',').map(s => s.trim()).filter(Boolean);
+  // Canadian addresses: the map search doesn't understand unit numbers, so take them out first
+  const c = cleanUnit(q);
+  const tries = [withArea(c)];
+  if (c !== q) tries.push(withArea(q));
+  const parts = c.split(',').map(s => s.trim()).filter(Boolean);
   for (let k = 1; k < Math.min(parts.length, 3); k++) tries.push(withArea(parts.slice(k).join(', ')));
-  const pin = q.match(/\b\d{6}\b/); if (pin) tries.push(withArea(pin[0]));
+  const pc = q.match(/\b([ABCEGHJ-NPRSTVXY]\d[ABCEGHJ-NPRSTV-Z])\s?(\d[ABCEGHJ-NPRSTV-Z]\d)\b/i);
+  if (pc) tries.push((pc[1] + ' ' + pc[2]).toUpperCase() + ', Canada');
   let res = null;
   for (let t = 0; t < tries.length && !res; t++) {
     for (const fn of [nominatim, photon]) {
