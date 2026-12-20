@@ -744,7 +744,15 @@ details summary{cursor:pointer;font-weight:600;min-height:32px}
     <label for="startText">…or type the start address (warehouse / hub)</label>
     <input type="text" id="startText" placeholder="e.g. 123 Main St, Brampton, ON L6X 0A1">
     <p class="hint" id="startInfo">No start set yet.</p>
-    <label class="chk"><input type="checkbox" id="ret"> Come back to the start at the end</label>
+    <label>Where do you finish?</label>
+    <label class="chk" style="margin-top:4px"><input type="radio" name="endMode" id="endLast" value="last"> At the last delivery</label>
+    <label class="chk" style="margin-top:4px"><input type="radio" name="endMode" id="endStart" value="start"> Back where I started</label>
+    <label class="chk" style="margin-top:4px"><input type="radio" name="endMode" id="endOther" value="other"> Somewhere else (home, warehouse…)</label>
+    <div id="endBox" class="hide">
+      <label for="endText">End address</label>
+      <input type="text" id="endText" placeholder="e.g. 88 Maple Ave, Guelph, ON N1H 3V5">
+      <p class="hint" id="endInfo"></p>
+    </div>
     <label>Navigate with</label>
     <div class="row">
       <label class="chk" style="margin:0"><input type="radio" name="navApp" id="navG" value="google"> Google Maps</label>
@@ -795,7 +803,7 @@ details summary{cursor:pointer;font-weight:600;min-height:32px}
     <p class="hint" id="navHint"></p>
     <button id="navSw" style="width:100%;margin-top:8px;min-height:40px;font-size:14px"></button>
   </div>
-  <div class="card hide" id="finished"><h2>All stops done 🎉</h2><p class="hint" id="finTxt"></p></div>
+  <div class="card hide" id="finished"><h2>All stops done 🎉</h2><p class="hint" id="finTxt"></p><a class="btn hide" id="navEnd" href="#" target="_blank" rel="noopener"></a></div>
 
   <div id="map"></div>
 
@@ -839,6 +847,7 @@ const save = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)) } catc
 let S = load(KEY, null) || { start: null, ret: false, area: '', addrs: '', stops: [], order: [], hist: [] };
 let geo = load(GKEY, {});
 if (!S.nav) S.nav = 'google';
+if (!S.endMode) S.endMode = S.ret ? 'start' : 'last'; // older saved routes
 const persist = () => save(KEY, S);
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
@@ -854,16 +863,17 @@ function hav(a, b) {
 }
 
 /* ---------- route optimizer: nearest neighbour + 2-opt + or-opt ---------- */
-// pts[0] is the fixed start. If closed, route returns to pts[0].
-function solve(pts, closed) {
+// pts[0] is the fixed start. If hasEnd, the last point is a fixed finish (home, warehouse…).
+// Returns the visiting order without the finish point.
+function solve(pts, hasEnd) {
   const n = pts.length;
   if (n <= 2) return [...Array(n).keys()];
   const D = Array.from({ length: n }, (_, i) => { const r = new Float64Array(n); for (let j = 0; j < n; j++) r[j] = i === j ? 0 : hav(pts[i], pts[j]); return r });
   // nearest neighbour
-  const used = new Uint8Array(n); used[0] = 1; let p = [0];
-  for (let k = 1; k < n; k++) { const l = p[p.length - 1]; let b = -1, bd = Infinity; for (let j = 0; j < n; j++) if (!used[j] && D[l][j] < bd) { bd = D[l][j]; b = j } used[b] = 1; p.push(b) }
-  if (closed) p.push(0);
-  const m = p.length, last = closed ? m - 2 : m - 1; // last movable index
+  const E = n - 1, used = new Uint8Array(n); used[0] = 1; if (hasEnd) used[E] = 1; let p = [0];
+  for (let k = 1; k < (hasEnd ? n - 1 : n); k++) { const l = p[p.length - 1]; let b = -1, bd = Infinity; for (let j = 0; j < n; j++) if (!used[j] && D[l][j] < bd) { bd = D[l][j]; b = j } used[b] = 1; p.push(b) }
+  if (hasEnd) p.push(E);
+  const m = p.length, last = hasEnd ? m - 2 : m - 1; // last movable index
   const d = (i, j) => (i < 0 || j < 0) ? 0 : D[i][j];
   const nx = i => i + 1 < m ? p[i + 1] : -1;
   let improved = true, guard = 0;
@@ -894,7 +904,7 @@ function solve(pts, closed) {
       }
     }
   }
-  if (closed) p.pop();
+  if (hasEnd) p.pop();
   return p;
 }
 
@@ -921,6 +931,13 @@ function withArea(q) {
   if (!a || PROV.test(q)) return q; // address already says where it is
   return q + ', ' + a;
 }
+function cleanUnit(q) {
+  return q
+    .replace(/\b(unit|apt|apartment|suite|ste|room|rm|buzz(er)?|bsmt|basement)\b\.?(?:\s*#?\s*(?=[\w-]*\d)[\w-]+\s*,?|\s*,)\s*/gi, '') // "Unit 5," "Apt 12B" "Buzz 1234"
+    .replace(/(^|,\s*)#\s*\w+\s*[-,]?\s*/g, '$1')           // "#302 10 Elm Dr" / "#302-10 Elm Dr"
+    .replace(/(^|,\s*)\w{1,5}\s*-\s*(\d+\w?\s+\D)/, '$1$2')     // "302-10 Elm Dr" -> "10 Elm Dr"
+    .replace(/\s{2,}/g, ' ').replace(/^[,\s]+|[,\s]+$/g, '').trim();
+}
 const far = g => S.start && hav(S.start, g) > 400; // throw away matches in the wrong part of the country
 async function geocode(q) {
   const key = withArea(q).toLowerCase();
@@ -946,12 +963,26 @@ async function geocode(q) {
 
 /* ---------- setup ---------- */
 $('startText').value = S.start?.label && !S.start.gps ? S.start.label : '';
-$('area').value = S.area; $('addrs').value = S.addrs; $('ret').checked = S.ret;
+$('area').value = S.area; $('addrs').value = S.addrs;
+$('endText').value = S.end?.label || '';
+function showEnd() {
+  $({ last: 'endLast', start: 'endStart', other: 'endOther' }[S.endMode]).checked = true;
+  $('endBox').classList.toggle('hide', S.endMode !== 'other');
+  $('endInfo').textContent = S.end ? `End: ${S.end.label} (${S.end.lat.toFixed(5)}, ${S.end.lng.toFixed(5)})` : 'It will be found on the map when you make the route.';
+}
+showEnd();
 function showStart() { $('startInfo').textContent = S.start ? `Start: ${S.start.label} (${S.start.lat.toFixed(5)}, ${S.start.lng.toFixed(5)})` : 'No start set yet — the route will begin at the first address.' }
 showStart();
 function countLines() { const n = parseLines().length; $('cnt').textContent = n + (n === 1 ? ' address' : ' addresses') }
 for (const id of ['area', 'addrs']) $(id).addEventListener('input', () => { S.area = $('area').value; S.addrs = $('addrs').value; persist(); countLines() });
-$('ret').onchange = () => { S.ret = $('ret').checked; persist() };
+for (const id of ['endLast', 'endStart', 'endOther']) $(id).onchange = e => { S.endMode = e.target.value; persist(); showEnd() };
+$('endText').addEventListener('change', () => { if (S.end && S.end.label !== $('endText').value.trim()) { S.end = null; persist(); showEnd() } });
+// where the route finishes, or null to finish at the last delivery
+function endPt() {
+  if (S.endMode === 'start' && S.start) return { ...S.start, text: S.start.gps ? '' : S.start.label, man: !!S.start.gps, label: S.start.gps ? 'your start point' : S.start.label };
+  if (S.endMode === 'other' && S.end) return { ...S.end, text: S.end.label, label: S.end.label };
+  return null;
+}
 $(S.nav === 'tesla' ? 'navT' : 'navG').checked = true;
 for (const id of ['navG', 'navT']) $(id).onchange = e => { S.nav = e.target.value; persist() };
 $('startText').addEventListener('change', () => { if (!$('startText').value.trim() && S.start && !S.start.gps) { S.start = null; persist(); showStart() } });
@@ -974,7 +1005,7 @@ $('go').onclick = async () => {
   const lines = parseLines();
   if (!lines.length) return toast('Paste at least one address first');
   if (S.order.length && S.stops.some(s => s.st) && !(await ask('This replaces your current route and its delivered ticks. Continue?'))) return;
-  S.area = $('area').value; S.addrs = $('addrs').value; S.ret = $('ret').checked;
+  S.area = $('area').value; S.addrs = $('addrs').value;
   // merge duplicates
   const map = new Map();
   for (const l of lines) {
@@ -993,6 +1024,13 @@ $('go').onclick = async () => {
       S.start = g ? { lat: g.lat, lng: g.lng, label: st } : sv; showStart();
       if (!g) toast('Could not find the start address — using ' + (sv ? sv.label : 'first stop'));
     }
+    const et = $('endText').value.trim();
+    if (S.endMode === 'other' && et && (!S.end || S.end.label !== et)) {
+      $('ptxt').textContent = 'Finding end address…';
+      const g = await geocode(et);
+      S.end = g ? { lat: g.lat, lng: g.lng, label: et } : null; showEnd();
+      if (!g) toast('Could not find the end address — the route will finish at the last delivery.', 4500);
+    }
     const todo = stops.filter(s => s.lat == null);
     let done = 0; const t0 = Date.now();
     for (const s of todo) {
@@ -1004,6 +1042,7 @@ $('go').onclick = async () => {
       const per = (Date.now() - t0) / done, left = Math.round(per * (todo.length - done) / 1000);
       $('ptxt').textContent = `Found ${done} of ${todo.length}…` + (left > 3 ? ` about ${left > 90 ? Math.round(left / 60) + ' min' : left + ' s'} left` : '');
     }
+  } catch (e) { console.error(e); toast('Something went wrong: ' + e.message, 5000); return
   } finally { $('go').disabled = false; $('prog').classList.add('hide') }
   S.stops = stops; S.hist = [];
   optimize(); persist(); showRun();
@@ -1017,8 +1056,10 @@ function optimize(fromPos) {
   const doneIds = S.order.filter(id => byId(id)?.st);
   let origin = fromPos || S.start;
   if (!origin && !pending.length) { S.order = doneIds; return }
-  const pts = [origin || pending[0], ...pending];
-  const p = solve(pts, S.ret && !!S.start);
+  if (!pending.length) { S.order = [...doneIds, ...S.order.filter(id => !byId(id)?.st)]; return }
+  const end = endPt();
+  const pts = [origin || pending[0], ...pending, ...(end ? [end] : [])];
+  const p = solve(pts, !!end);
   const ord = p.slice(1).map(i => pending[i - 1].id);
   if (!origin) { /* start is pending[0] itself, keep it first */ ord.unshift(pending[0].id); ord.splice(ord.lastIndexOf(pending[0].id), 1) }
   S.order = [...doneIds, ...new Set(ord)];
@@ -1044,10 +1085,10 @@ const curId = () => S.order.find(id => !byId(id).st);
 function km() {
   let t = 0, prev = S.start; const pts = S.order.map(byId).filter(s => s.lat != null);
   for (const s of pts) { if (prev) t += hav(prev, s); prev = s }
-  if (S.ret && S.start && prev) t += hav(prev, S.start);
+  const e = endPt(); if (e && prev) t += hav(prev, e);
   return t * 1.3; // roads are ~30% longer than straight lines
 }
-function navUrl(s) { return 'https://www.google.com/maps/dir/?api=1&travelmode=driving&destination=' + encodeURIComponent(withArea(s.text)) }
+function navUrl(s) { return 'https://www.google.com/maps/dir/?api=1&travelmode=driving&destination=' + encodeURIComponent(s.man ? `${s.lat},${s.lng}` : withArea(s.text)) }
 function nav10Url() {
   const rest = S.order.map(byId).filter(s => !s.st).slice(0, 10);
   if (!rest.length) return '#';
@@ -1075,7 +1116,12 @@ function render(fit) {
     $('nav').textContent = T ? 'Send to Tesla' : 'Navigate in Google Maps'; $('nav').classList.toggle('tesla', T);
     $('navHint').textContent = T ? 'Tap Send to Tesla, then pick “Tesla” in the share menu. Tapping Delivered or Not delivered sends the next stop straight away.' : '';
     $('navSw').textContent = T ? 'Using Tesla · switch to Google Maps' : 'Using Google Maps · switch to Tesla';
-  } else { const f = S.stops.filter(s => s.st === 'f').length; $('finTxt').textContent = `${delivered} parcels delivered` + (f ? `, ${f} stops not delivered.` : '.') }
+  } else {
+    const f = S.stops.filter(s => s.st === 'f').length, e = endPt(), T = S.nav === 'tesla';
+    $('finTxt').textContent = `${delivered} parcels delivered` + (f ? `, ${f} stops not delivered.` : '.') + (e ? ` Last leg: ${e.label}.` : '');
+    $('navEnd').classList.toggle('hide', !e);
+    if (e) { $('navEnd').href = T ? '#' : navUrl(e); $('navEnd').target = T ? '_self' : '_blank'; $('navEnd').textContent = T ? 'Send end point to Tesla' : 'Navigate to end point'; $('navEnd').classList.toggle('tesla', T) }
+  }
   $('nav10').href = nav10Url();
   // list
   $('list').innerHTML = S.order.map((id, i) => { const s = byId(id); return `<li data-id="${id}" class="${s.st === 'd' ? 'done' : s.st === 'f' ? 'fail' : id === cur ? 'now' : ''}"><span class="n">${i + 1}</span><span class="t">${esc(s.text)}${s.count > 1 ? `<span class="tag c">×${s.count}</span>` : ''}${s.q === 'approx' ? '<span class="tag a">approx pin</span>' : ''}</span></li>` }).join('');
@@ -1090,7 +1136,8 @@ function render(fit) {
     const cls = s.st === 'd' ? 'd' : s.st === 'f' ? 'f' : id === cur ? 'c' : '';
     L.marker([s.lat, s.lng], { icon: icon(cls, i + 1, id === cur ? 30 : 24), zIndexOffset: id === cur ? 1000 : 0 }).bindPopup(`<b>${i + 1}.</b> ${esc(s.text)}`).addTo(layer);
   });
-  if (S.ret && S.start && line.length > 1) line.push([S.start.lat, S.start.lng]);
+  const e = endPt();
+  if (e && line.length) { line.push([e.lat, e.lng]); if (S.endMode === 'other') L.marker([e.lat, e.lng], { icon: icon('s', '⚑', 28) }).bindPopup('End: ' + esc(e.label)).addTo(layer) }
   if (line.length > 1) L.polyline(line, { color: '#ff5a1f', weight: 3, opacity: .75 }).addTo(layer);
   if (fit && line.length) map.fitBounds(line, { padding: [24, 24], maxZoom: 16 });
   else if (!line.length) map.setView([20, 0], 2);
@@ -1113,8 +1160,9 @@ function copyFallback(text) {
   try { navigator.clipboard.writeText(text).then(ok, () => toast('Sharing doesn\'t work here. Open the web link in Chrome or Safari.', 4500)) }
   catch { toast('Sharing doesn\'t work here. Open the web link in Chrome or Safari.', 4500) }
 }
+$('navEnd').onclick = ev => { if (S.nav !== 'tesla') return; ev.preventDefault(); const e = endPt(); if (e) sendTesla(e) };
 $('nav').onclick = e => { if (S.nav !== 'tesla') return; e.preventDefault(); const id = curId(); if (id) sendTesla(byId(id)) };
-function markAndSend(st) { mark(st); if (S.nav === 'tesla') { const n = curId(); if (n) sendTesla(byId(n)) } }
+function markAndSend(st) { mark(st); if (S.nav === 'tesla') { const n = curId(), e = endPt(); if (n) sendTesla(byId(n)); else if (e) sendTesla(e) } }
 $('done').onclick = () => markAndSend('d');
 $('fail').onclick = () => markAndSend('f');
 $('navSw').onclick = () => { S.nav = S.nav === 'tesla' ? 'google' : 'tesla'; $(S.nav === 'tesla' ? 'navT' : 'navG').checked = true; persist(); render() };
